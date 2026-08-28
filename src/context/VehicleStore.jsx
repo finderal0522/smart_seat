@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+﻿import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { vehicleData as initVehicle, safetyData as initSafety, weatherData as initWeather } from '../data/mockData';
 import { fetchWeatherByCoords, isWeatherConfigured } from '../services/weatherApi';
 import { api, createVehicleWebSocket } from '../services/api';
@@ -196,6 +196,15 @@ export function VehicleProvider({ children }) {
     source: null, manual: false,
   });
 
+  // watchPosition 的 watch ID（用于清理）
+  const watchIdRef = useRef(null);
+  // 上次位置更新时间戳（节流，避免高频回调触发过多 re-render）
+  const lastWatchTsRef = useRef(0);
+  // 上次经纬度（距离过小不更新，减少无意义刷新）
+  const lastWatchCoordsRef = useRef({ lat: null, lon: null });
+  // GPS 是否已被拒绝（被拒后不再尝试 watchPosition，直接走 IP）
+  const gpsDeniedRef = useRef(false);
+
   // 获取车辆当前位置：
   //   1. 浏览器原生 GPS（精度最高，~10米级）
   //   2. GPS 失败/超时/被拒 → 后端代理 IP 定位（pconline / ipinfo，城市级精度）
@@ -215,6 +224,7 @@ export function VehicleProvider({ children }) {
         (gpsError) => {
           // GPS 失败 → 降级到后端 IP 定位
           console.warn('[location] GPS 定位失败:', gpsError?.message || gpsError);
+          if (gpsError?.code === 1) gpsDeniedRef.current = true;
           fallbackToIP(gpsError);
         },
         { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
@@ -251,13 +261,53 @@ export function VehicleProvider({ children }) {
     }
   }, []);
 
-  // 应用启动时自动获取一次位置
+  // 应用启动：先单次定位，成功后启动 watchPosition 持续追踪
   useEffect(() => {
     refreshLocation();
+
+    const startWatch = setTimeout(() => {
+      if (gpsDeniedRef.current) return;
+      if (!navigator.geolocation) return;
+      if (watchIdRef.current != null) return;
+
+      watchIdRef.current = navigator.geolocation.watchPosition(
+        (position) => {
+          const { latitude, longitude } = position.coords;
+          const now = Date.now();
+          if (now - lastWatchTsRef.current < 3000) return;
+          const prev = lastWatchCoordsRef.current;
+          if (prev.lat != null && prev.lon != null) {
+            const dLat = latitude - prev.lat;
+            const dLon = longitude - prev.lon;
+            if (Math.sqrt(dLat * dLat + dLon * dLon) < 0.0005) return;
+          }
+          lastWatchTsRef.current = now;
+          lastWatchCoordsRef.current = { lat: latitude, lon: longitude };
+          const city = findNearestCity(latitude, longitude);
+          setLocation({ city, latitude, longitude, located: true, loading: false, error: null, denied: false, source: 'gps', manual: false });
+        },
+        (err) => { console.warn('[location] watchPosition 错误:', err?.message || err); },
+        { enableHighAccuracy: true, maximumAge: 10000 }
+      );
+    }, 5000);
+
+    return () => {
+      clearTimeout(startWatch);
+      if (watchIdRef.current != null) {
+        navigator.geolocation?.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
   }, [refreshLocation]);
 
   // 手动选择城市：定位失败或用户想切换城市时的可靠兜底，不依赖浏览器权限
   const setCity = useCallback((cityName) => {
+    // 停止 watchPosition（手动模式不需要持续追踪）
+    if (watchIdRef.current != null) {
+      navigator.geolocation?.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+
     const found = CITY_COORDS.find(c => c.name === cityName);
     if (found) {
       setLocation({
